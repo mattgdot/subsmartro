@@ -1,4 +1,4 @@
-# fly.toml app configuration file generated for subsmartro on 2026-12-24T13:41:14Z
+# fly.toml app configuration file generated for subsmartro on 2026-12-24T13:42:47Z
 #
 # See https://docs.fly.io/reference/configuration for information about how to use this file.
 #
@@ -9,9 +9,9 @@ primary_region = 'fra'
 [build]
 
 [http_service]
-  internal_port = 3000
+  internal_port = 80
   force_https = true
-  auto_stop_machines = true
+  auto_stop_machines = 'stop'
   auto_start_machines = true
   min_machines_running = 0
   processes = ['app']
