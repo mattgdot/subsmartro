@@ -1,0 +1,15 @@
+{
+	"name": "stremio-addon-SubSmart",
+	"version": "0.0.1",
+	"type": "module",
+	"description": "Toate subtitrarile in romana intr-un singur loc",
+	"scripts": {
+		"start": "node server.js"
+	},
+	"dependencies": {
+		"adm-zip": "^0.6.1",
+		"dotenv": "^18.0.10",
+		"node-unrar-js": "^2.0.2",
+		"stremio-addon-sdk": "1.1.x"
+	}
+}
