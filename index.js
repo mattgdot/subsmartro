@@ -2,63 +2,98 @@ import 'dotenv/config';
 import express from 'express';
 import AdmZip from 'adm-zip';
 import { createExtractorFromData } from 'node-unrar-js';
+import { chooseBestSubtitle } from './gemini.js';
 
-const port = Number(process.env.PORT) || 7000;
-const host = process.env.HOST || '127.0.0.1';
-const publicUrl = process.env.PUBLIC_URL || `http://${host}:${port}`;
-const apiKey = process.env.SUBSRO_API_KEY;
-if (!apiKey) throw new Error('SUBSRO_API_KEY is not set');
+const PORT = Number(process.env.PORT) || 80;
+const HOST = process.env.HOST || '127.0.0.1';
 
-const API = 'https://api.subs.ro/v1.0';
-const SUB_EXTS = ['.srt', '.vtt', '.sub', '.txt']; // in order of preference
+if (HOST === '0.0.0.0' && !process.env.PUBLIC_URL) {
+    throw new Error('PUBLIC_URL must be set when HOST is 0.0.0.0');
+}
+
+const PUBLIC_URL = (process.env.PUBLIC_URL || `http://${HOST}:${PORT}`).replace(/\/+$/, '');
+const { SUBSRO_API_KEY, OPENSUBS_API_KEY } = process.env;
+if (!SUBSRO_API_KEY) throw new Error('SUBSRO_API_KEY is not set');
+if (!OPENSUBS_API_KEY) throw new Error('OPENSUBS_API_KEY is not set');
+
+const SUB_FILE = /\.(srt|vtt|sub|txt)$/i;
 const CACHE_TTL = 60 * 60 * 1000;
 const CACHE_MAX = 200;
 const CONCURRENCY = 5;
 
 const manifest = {
     id: 'community.SubSmart',
-    version: '0.0.2',
+    version: '0.0.4',
     name: 'SubSmart RO',
     description: 'Toate subtitrarile in romana intr-un singur loc, ordonate dupa cat de bine se potrivesc.',
     catalogs: [],
     resources: ['subtitles'],
     types: ['movie', 'series'],
     idPrefixes: ['tt'],
-    logo: 'https://drive.google.com/uc?export=download&id=1TSXuU1VnLw7nfuiboc_8NNx2YcsO3UOI'
+    logo: 'https://drive.google.com/uc?export=download&id=1TSXuU1VnLw7nfuiboc_8NNx2YcsO3UOI',
 };
 
-// ---------- subs.ro ----------
+// ---------- HTTP ----------
 
-function apiFetch(path) {
-    return fetch(`${API}${path}`, {
-        headers: { 'X-Subs-Api-Key': apiKey },
-        signal: AbortSignal.timeout(10_000),
-    });
+/** fetch with a timeout; throws on any non-2xx answer. */
+async function request(url, options = {}) {
+    const res = await fetch(url, { ...options, signal: AbortSignal.timeout(10_000) });
+    if (!res.ok) throw new Error(`${res.status} from ${url}`);
+    return res;
 }
 
-const cache = new Map(); // id -> { promise, expires }
+const subsRo = (path) =>
+    request(`https://api.subs.ro/v1.0${path}`, { headers: { 'X-Subs-Api-Key': SUBSRO_API_KEY } });
 
-function download(id) {
-    const hit = cache.get(id);
+const openSubs = (path, options = {}) =>
+    request(`https://api.opensubtitles.com/api/v1${path}`, {
+        ...options,
+        headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            'Api-Key': OPENSUBS_API_KEY,
+            'User-Agent': 'SubSmartRO v0.0.4',
+        },
+    });
+
+const toBuffer = async (res) => Buffer.from(await res.arrayBuffer());
+
+// ---------- downloads (cached) ----------
+
+const cache = new Map(); // key -> { promise, expires }
+
+function cached(key, load) {
+    const hit = cache.get(key);
     if (hit && hit.expires > Date.now()) return hit.promise;
 
-    const promise = apiFetch(`/subtitle/${id}/download`).then(async (res) => {
-        if (!res.ok) throw new Error(`Download ${id} failed: ${res.status}`);
-        return Buffer.from(await res.arrayBuffer());
-    });
-    promise.catch(() => cache.delete(id)); // never cache failures
+    const promise = load();
+    promise.catch(() => cache.delete(key)); // never cache failures
 
-    cache.delete(id);
-    cache.set(id, { promise, expires: Date.now() + CACHE_TTL });
+    cache.delete(key);
+    cache.set(key, { promise, expires: Date.now() + CACHE_TTL });
     if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
     return promise;
 }
 
-// ---------- archives ----------
+const downloadSubsRo = (id) =>
+    cached(`subsro:${id}`, async () => toBuffer(await subsRo(`/subtitle/${id}/download`)));
+
+// Cached too, because OpenSubtitles limits the number of downloads.
+const downloadOpenSubs = (id) =>
+    cached(`opensubs:${id}`, async () => {
+        const res = await openSubs('/download', {
+            method: 'POST',
+            body: JSON.stringify({ file_id: Number(id) }),
+        });
+        const { link } = await res.json();
+        return toBuffer(await request(link));
+    });
+
+// ---------- files ----------
 
 /** Returns [{ name, read() }] for ZIP or RAR, or null if it isn't an archive. */
 async function openArchive(buffer) {
-    const magic = buffer.subarray(0, 4).toString('latin1');
+    const magic = buffer.toString('latin1', 0, 4);
 
     if (magic.startsWith('PK')) {
         return new AdmZip(buffer)
@@ -68,36 +103,21 @@ async function openArchive(buffer) {
     }
 
     if (magic === 'Rar!') {
-        const data = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
+        const data = Uint8Array.from(buffer).buffer; // exact copy of the bytes
         const extractor = await createExtractorFromData({ data });
         return [...extractor.getFileList().fileHeaders]
             .filter((h) => !h.flags.directory)
-            .map((h) => ({
-                name: h.name,
+            .map(({ name }) => ({
+                name,
                 read: () => {
                     // the generator must be fully consumed to release memory
-                    const [file] = [...extractor.extract({ files: [h.name] }).files];
-                    return file?.extraction ? Buffer.from(file.extraction) : null;
+                    const [file] = [...extractor.extract({ files: [name] }).files];
+                    return file?.extraction && Buffer.from(file.extraction);
                 },
             }));
     }
 
     return null;
-}
-
-const baseName = (path) => path.split(/[\\/]/).pop();
-
-/** Matches S01E02, s1e2, S01.E02 and 1x02. */
-function episodeRegex(season, episode) {
-    const s = Number(season);
-    const e = Number(episode);
-    return new RegExp(`(?<![a-z0-9])(s0*${s}[ ._-]*e|0*${s}x)0*${e}(?!\\d)`, 'i');
-}
-
-function isWantedSubtitle(path, season, episode) {
-    const name = baseName(path).toLowerCase();
-    if (!SUB_EXTS.some((ext) => name.endsWith(ext))) return false;
-    return !season || !episode || episodeRegex(season, episode).test(name);
 }
 
 function decodeSubtitle(bytes) {
@@ -110,138 +130,50 @@ function decodeSubtitle(bytes) {
     }
 }
 
-// ---------- scoring ----------
-
-// What decides sync is which cut and source a subtitle was timed for.
-const SOURCES = {
-    bluray: /\b(blu ?ray|bd ?rip|br ?rip|bd ?remux|remux)\b/,
-    web: /\b(web ?dl|web ?rip|web|amzn|nf|dsnp|hmax|atvp)\b/,
-    hdtv: /\b(hdtv|pdtv)\b/,
-    dvd: /\b(dvd ?rip|dvd)\b/,
-    cam: /\b(cam ?rip|hd ?cam|hd ?ts|telesync)\b/,
-};
-const EDITIONS = {
-    extended: /\bextended\b/,
-    unrated: /\bunrated\b/,
-    directors: /\bdirector ?s ?cut\b/,
-    imax: /\bimax\b/,
-};
-const RESOLUTIONS = {
-    2160: /\b(2160p|4k|uhd)\b/,
-    1080: /\b1080[pi]\b/,
-    720: /\b720p\b/,
-};
-
-const normalize = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-const detect = (text, table) => Object.keys(table).filter((k) => table[k].test(text));
-
-/** For file names: skip the title, so "Madame Web" isn't read as a WEB release. */
-function releasePart(text) {
-    const marker = text.match(/.*\b(s\d+ ?e\d+|\d+x\d+|(19|20)\d\d)\b/);
-    return marker ? text.slice(marker[0].length) : text;
-}
-
-function releaseGroup(filename) {
-    const clean = filename
-        .replace(/\.(mkv|mp4|avi|mov|m4v|ts)$/i, '')
-        .replace(/(\s*\[[^\]]*\])+$/, ''); // trailing [rarbg], [eztv] etc.
-    const group = clean.match(/-([a-z0-9]+)$/i)?.[1].toLowerCase();
-    return group && !['dl', 'rip', 'ray'].includes(group) ? group : null;
-}
-
-function parseVideo(filename) {
-    const text = releasePart(normalize(filename));
-    return {
-        group: releaseGroup(filename),
-        source: detect(text, SOURCES),
-        edition: detect(text, EDITIONS),
-        resolution: detect(text, RESOLUTIONS),
-    };
-}
-
-function scoreSubtitle(video, entryName, itemMeta) {
-    const file = releasePart(normalize(entryName));
-    const meta = normalize(itemMeta);
-    // Trust the file name; fall back to the item metadata when it says nothing.
-    const attr = (table) => {
-        const fromFile = detect(file, table);
-        return fromFile.length ? fromFile : detect(meta, table);
-    };
-    const overlaps = (a, b) => a.some((x) => b.includes(x));
-
-    let score = 0;
-
-    if (video.group) {
-        const word = new RegExp(`\\b${video.group}\\b`);
-        if (word.test(file)) score += 50;
-        else if (word.test(meta)) score += 40;
-    }
-
-    const source = attr(SOURCES);
-    if (video.source.length && source.length) {
-        score += overlaps(video.source, source) ? 30 : -30;
-    }
-
-    const edition = attr(EDITIONS);
-    if (video.edition.length || edition.length) {
-        score += overlaps(video.edition, edition) ? 15 : -25;
-    }
-
-    if (overlaps(video.resolution, attr(RESOLUTIONS))) score += 5;
-
-    return score;
-}
-
 // ---------- search ----------
 
-const itemMetadata = (item) =>
-    [item.title, item.name, item.release, item.releases, item.release_name,
-        item.description, item.notes, item.tags]
-        .flat()
-        .filter((v) => typeof v === 'string')
-        .join(' ');
+const baseName = (path) => path.split(/[\\/]/).pop();
 
-async function tracksForItem(item, video, season, episode) {
-    const entries = await openArchive(await download(item.id));
-    // Not an archive: the download is the subtitle itself.
-    const names = entries
-        ? entries.map((e) => e.name).filter((n) => isWantedSubtitle(n, season, episode))
-        : [null];
-    const meta = itemMetadata(item);
-
-    return names.map((name, idx) => {
-        const label = name ? baseName(name) : `subtitle-${item.id}.srt`;
-        const ext = SUB_EXTS.findIndex((x) => label.toLowerCase().endsWith(x));
-        const score = scoreSubtitle(video, name ? label : '', meta)
-        return {
-            score: score,
-            ext,
-            track: {
-                id: `${score}%; ${item.translator}; ID: ${item.id}:${idx}`,
-                label,
-                lang: 'ron',
-                url: `${publicUrl}/subdwl/${item.id}${name ? `?name=${encodeURIComponent(name)}` : ''}`,
-            },
-        };
-    });
+function isWantedSubtitle(path, season, episode) {
+    const name = baseName(path);
+    if (!SUB_FILE.test(name)) return false;
+    if (!season || !episode) return true;
+    // matches S01E02, s1e2, S01.E02 and 1x02
+    const s = `0*${Number(season)}`;
+    return new RegExp(`(?<![a-z0-9])(s${s}[ ._-]*e|${s}x)0*${Number(episode)}(?!\\d)`, 'i').test(name);
 }
 
-async function searchSubtitles(filename, imdbId, season, episode) {
-    const res = await apiFetch(`/search/imdbid/${imdbId}?language=ro`);
-    if (!res.ok) {
-        console.warn(`Search ${imdbId} failed: ${res.status}`);
-        return [];
+const track = (author, id, label, path) => ({
+    id: `${author}; ID: ${id}`,
+    label,
+    lang: 'ron',
+    url: `${PUBLIC_URL}/subdwl/${path}`,
+});
+
+async function tracksFromSubsRo(item, season, episode) {
+    const entries = await openArchive(await downloadSubsRo(item.id));
+
+    // Not an archive: the download is the subtitle itself.
+    if (!entries) {
+        return [track(item.translator, `${item.id}:0`, `subtitle-${item.id}.srt`, item.id)];
     }
+
+    return entries
+        .filter((e) => isWantedSubtitle(e.name, season, episode))
+        .map((e, i) =>
+            track(item.translator, `${item.id}:${i}`, baseName(e.name),
+                `${item.id}?name=${encodeURIComponent(e.name)}`));
+}
+
+async function searchSubsRo(imdbId, season, episode) {
+    const res = await subsRo(`/search/imdbid/${imdbId}?language=ro`);
     const { items } = await res.json();
     if (!Array.isArray(items)) return [];
 
-    const video = parseVideo(filename);
     const results = [];
-
     for (let i = 0; i < items.length; i += CONCURRENCY) {
-        const batch = items.slice(i, i + CONCURRENCY);
         const settled = await Promise.allSettled(
-            batch.map((item) => tracksForItem(item, video, season, episode)),
+            items.slice(i, i + CONCURRENCY).map((item) => tracksFromSubsRo(item, season, episode)),
         );
         for (const r of settled) {
             // one broken archive shouldn't sink the whole list
@@ -249,19 +181,55 @@ async function searchSubtitles(filename, imdbId, season, episode) {
             else console.warn(r.reason.message);
         }
     }
+    return results;
+}
 
-    console.log(results)
+async function searchOpenSubs(imdbId, season, episode) {
+    const id = Number(imdbId.slice(2)); // the API wants the number only
+    // For series, Stremio sends the show's ID, which is the "parent" ID here.
+    const query = season && episode
+        ? { episode_number: episode, languages: 'ro', parent_imdb_id: id, season_number: season, type: 'episode' }
+        : { imdb_id: id, languages: 'ro', type: 'movie' };
 
-    return results.sort((a, b) => b.score - a.score || a.ext - b.ext).map((r) => r.track);
+    const res = await openSubs(`/subtitles?${new URLSearchParams(query)}`);
+    const { data } = await res.json();
+    if (!Array.isArray(data)) return [];
+
+    return data.flatMap(({ attributes: a }) => {
+        const file = a.files?.[0];
+        if (!file) return [];
+        return [track(a.uploader?.name, file.file_id, a.release || file.file_name,
+            `${file.file_id}?opens=true`)];
+    });
+}
+
+async function searchSubtitles(filename, imdbId, season, episode) {
+    const orEmpty = (err) => {
+        console.warn(err.message);
+        return [];
+    };
+
+    let results = await searchSubsRo(imdbId, season, episode).catch(orEmpty);
+    if (!results.length) results = await searchOpenSubs(imdbId, season, episode).catch(orEmpty);
+    if (!filename || results.length < 2) return results;
+
+    try {
+        const ranked = await chooseBestSubtitle(filename, results);
+        const good = ranked.filter((r) => r.probability > 0.1).map((r) => r.sub);
+        return good.length ? good : results; // never let the AI hide everything
+    } catch (err) {
+        console.warn('AI ranking failed:', err.message);
+        return results;
+    }
 }
 
 // ---------- server ----------
+
 const app = express();
 const route = (handler) => (req, res, next) => handler(req, res).catch(next);
 
 app.use((req, res, next) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Headers', '*');
+    res.set({ 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*' });
     next();
 });
 
@@ -279,13 +247,17 @@ app.get(['/subtitles/:type/:id/:extra.json', '/subtitles/:type/:id.json'], route
 }));
 
 app.get('/subdwl/:id', route(async (req, res) => {
-    if (!/^\d+$/.test(req.params.id)) return res.status(400).send('Bad id');
+    const { id } = req.params;
+    if (!/^\d+$/.test(id)) return res.status(400).send('Bad id');
 
-    const buffer = await download(req.params.id);
-    const entries = await openArchive(buffer);
-    const bytes = entries
-        ? entries.find((e) => e.name === req.query.name)?.read()
-        : buffer;
+    let bytes;
+    if (req.query.opens) {
+        bytes = await downloadOpenSubs(id);
+    } else {
+        const buffer = await downloadSubsRo(id);
+        const entries = await openArchive(buffer);
+        bytes = entries ? entries.find((e) => e.name === req.query.name)?.read() : buffer;
+    }
     if (!bytes) return res.status(404).send('No subtitle found');
 
     res.type('text/plain; charset=utf-8').send(decodeSubtitle(bytes));
@@ -296,4 +268,4 @@ app.use((err, req, res, next) => {
     res.status(500).json({ message: 'Oops! Something went wrong.' });
 });
 
-app.listen(port, host, () => console.log(`App listening at ${publicUrl}`));
+app.listen(PORT, HOST, () => console.log(`App listening at ${PUBLIC_URL}`));
